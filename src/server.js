@@ -1,9 +1,9 @@
 import http from "node:http";
 import { ApprovalStore } from "./approval-store.js";
 import { AgentRuntime } from "./agent-runtime.js";
-import { EventStore } from "./event-store.js";
 import { HttpModelProvider } from "./model-provider.js";
 import { RuntimeError, SineraPrincipalResolver } from "./principal.js";
+import { RuntimeStore } from "./runtime-store.js";
 import { createSineraAppPlugin } from "./sinera-app-plugin.js";
 import { PluginRegistry, ToolRegistry } from "./tool-registry.js";
 
@@ -17,8 +17,15 @@ const allowedOrigins = new Set(
     .filter(Boolean),
 );
 
+const store = new RuntimeStore({
+  filename: process.env.SINERA_AGENT_DB_PATH || "./data/sinera-agent.sqlite",
+});
+const recoveredTurns = store.recoverInterruptedCommands();
+if (recoveredTurns > 0) {
+  console.warn(JSON.stringify({ kind: "sinera.agent.recovered_interrupted_turns", count: recoveredTurns }));
+}
+
 const approvals = new ApprovalStore();
-const events = new EventStore();
 const tools = new ToolRegistry({ approvals });
 const plugins = new PluginRegistry({ tools });
 plugins.install(createSineraAppPlugin({ apiBaseUrl }));
@@ -35,7 +42,7 @@ const runtime = new AgentRuntime({
   tools,
   plugins,
   approvals,
-  events,
+  store,
   maxSteps: process.env.SINERA_MAX_AGENT_STEPS,
 });
 
@@ -46,7 +53,7 @@ function corsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": origin,
     Vary: "Origin",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, Last-Event-ID",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   };
 }
@@ -153,7 +160,13 @@ const server = http.createServer(async (req, res) => {
 
       if (action === "messages" && req.method === "POST") {
         const body = await readJson(req);
-        writeJson(res, 202, runtime.sendMessage(principal, sessionId, body.content), cors);
+        const idempotencyKey = String(req.headers["idempotency-key"] || "");
+        writeJson(
+          res,
+          202,
+          runtime.sendMessage(principal, sessionId, body.content, idempotencyKey),
+          cors,
+        );
         return;
       }
 
@@ -172,8 +185,8 @@ const server = http.createServer(async (req, res) => {
         });
         res.write(": connected\n\n");
         const after = parseAfterSequence(req, sessionId, url);
-        for (const event of events.replay(sessionId, after)) writeSse(res, event);
-        const unsubscribe = events.subscribe(sessionId, (event) => writeSse(res, event));
+        for (const event of store.replay(sessionId, after)) writeSse(res, event);
+        const unsubscribe = store.subscribe(sessionId, (event) => writeSse(res, event));
         const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
         req.on("close", () => {
           clearInterval(heartbeat);
@@ -197,6 +210,18 @@ const server = http.createServer(async (req, res) => {
     else res.end();
   }
 });
+
+function shutdown(signal) {
+  console.log(JSON.stringify({ kind: "sinera.agent.stopping", signal }));
+  server.close(() => {
+    store.close();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(port, host, () => {
   console.log(JSON.stringify({ kind: "sinera.agent.started", host, port }));
