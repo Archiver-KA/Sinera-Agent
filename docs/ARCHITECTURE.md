@@ -59,9 +59,24 @@ A write approval is bound to:
 
 An approved record is consumed once. Reusing it for another call, arguments object, user, tool, or session fails closed.
 
-## 4. Session event log
+## 4. Durable session and event authority
 
-The in-process event log is the current source of truth for one Agent process. Events are append-only and carry a monotonically increasing `sequence` per session.
+`RuntimeStore` is the single source of truth for Agent sessions, conversation events, and accepted message commands. It uses SQLite from Node 24 and is opened by one Agent runtime process.
+
+The database contains three authoritative tables:
+
+```text
+sessions
+  -> Agent session owner + timestamps
+
+events
+  -> append-only ordered event stream
+
+message_commands
+  -> idempotency claim + response lifecycle
+```
+
+Events carry a monotonically increasing `sequence` per session. Sequence allocation and insert occur inside `BEGIN IMMEDIATE` transactions so two accepted writes cannot claim the same sequence.
 
 Initial event types:
 
@@ -81,11 +96,67 @@ approval.approved
 approval.denied
 ```
 
-SSE uses the event ID `{sessionId}:{sequence}`. Clients may reconnect with `Last-Event-ID` or `?after=<sequence>` and receive all later events before subscribing to live events.
+SSE uses the event ID `{sessionId}:{sequence}`. Clients may reconnect with `Last-Event-ID` or `?after=<sequence>` and receive all later persisted events before subscribing to live events.
 
-Current persistence is intentionally memory-only. A durable event repository is required before multi-instance or restart-safe production deployment. It must preserve the same append-only ordering and must not create a second conversation lifecycle.
+The database path is configured by:
 
-## 5. Plugin contract
+```text
+SINERA_AGENT_DB_PATH
+```
+
+The default is `./data/sinera-agent.sqlite`. Database files are not tracked by Git.
+
+### Restart invariant
+
+A process restart must never silently re-run an in-flight model/tool turn. On startup, every persisted message command still in `running` or `waiting_approval` is atomically transitioned to `failed` and receives:
+
+```text
+response.failed
+code = RUNTIME_RESTARTED
+```
+
+This intentionally prefers an explicit failed turn over duplicate external effects. The UI may let the user retry intentionally with a new idempotency key.
+
+Pending approval records themselves remain process-local in this slice. A restart therefore fails the associated turn closed; it never recreates or auto-approves the pending action.
+
+## 5. Message command idempotency
+
+`POST /v1/agent/sessions/:sessionId/messages` requires:
+
+```http
+Idempotency-Key: <8..128 chars>
+```
+
+Allowed key characters are ASCII letters, digits, `.`, `_`, `:`, and `-`.
+
+The key is scoped to one session. The runtime stores a SHA-256 digest of the normalized message content.
+
+Acceptance is one SQLite transaction:
+
+```text
+verify session owner
+  -> find same idempotency key
+  -> reject key/payload mismatch
+  -> reject another active command
+  -> insert command claim
+  -> update session timestamp
+  -> append message.user
+  -> append response.started
+  -> COMMIT
+  -> start model interaction
+```
+
+Effects occur only after the durable claim is committed.
+
+Retry behavior:
+
+- same key + same content: return the original `responseId`; no second `message.user`, `response.started`, or model call;
+- same key + different content: `409 IDEMPOTENCY_CONFLICT`;
+- different key while another command is `running` or `waiting_approval`: `409 CONFLICT`.
+
+Terminal response events and the message-command terminal state are committed atomically. This prevents restart recovery from appending a false failure after a response was already completed.
+
+## 6. Plugin contract
 
 Plugins register through `PluginRegistry.install()` and receive only the Sinera tool registry.
 
@@ -118,9 +189,9 @@ The initial native plugin exposes only read operations:
 - `sinera_get_account` -> `GET /v1/me`
 - `sinera_get_profile` -> `GET /v1/me/profile`
 
-No write tool ships enabled in the foundation slice.
+No write tool ships enabled in the foundation slices.
 
-## 6. Model boundary
+## 7. Model boundary
 
 The model adapter is configured only by:
 
@@ -134,7 +205,7 @@ The runtime sends a chat-completions compatible request with Sinera-owned system
 
 The initial adapter requests one complete model message and then projects response text into `response.delta` events. Replacing it with true upstream token streaming must not change the external event contract.
 
-## 7. Public API
+## 8. Public API
 
 ```http
 GET  /health
@@ -151,21 +222,23 @@ POST /v1/agent/approvals/:approvalId
 
 All `/v1/agent/*` routes require the Sinera Bearer token and verify it through `/v1/me`.
 
-## 8. Brand gate
+## 9. Brand gate
 
 `npm run check:brand` scans repository paths and text contents for forbidden upstream-brand tokens. The tokens are assembled inside the scanner so the forbidden spellings are not themselves stored in the repository.
 
 This gate is part of `npm run verify` and CI. Product/runtime naming is Sinera-only.
 
-## 9. Production blockers after this foundation
+## 10. Production blockers after durable storage
 
 Before production cutover:
 
-1. replace memory event/session storage with a durable single-writer repository;
-2. add bounded idempotency for accepted message commands and write-tool effects;
-3. add production telemetry without prompt/token/secret leakage;
-4. add a real plugin allowlist/configuration store;
-5. add per-plugin network policy and timeouts;
-6. add true model streaming behind the unchanged event protocol;
-7. add load, reconnect, replay, cancellation, and multi-instance tests;
+1. add idempotency contracts for every write-tool effect at the target Sinera `/v1` command boundary;
+2. add production telemetry without prompt/token/secret leakage;
+3. add a real plugin allowlist/configuration store;
+4. add per-plugin network policy and timeouts;
+5. add true model streaming behind the unchanged event protocol;
+6. add load, reconnect, replay, cancellation, corruption/recovery, and SQLite lock-contention tests;
+7. define multi-instance deployment before running more than one Agent process against one logical runtime authority;
 8. enable write tools only after their target `/v1` domain contracts and approval UI are verified.
+
+Until item 7 is closed, deployment is intentionally one Agent process per runtime database authority.
