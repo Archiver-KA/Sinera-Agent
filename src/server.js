@@ -2,6 +2,7 @@ import http from "node:http";
 import { ApprovalStore } from "./approval-store.js";
 import { AgentRuntime } from "./agent-runtime.js";
 import { HttpModelProvider } from "./model-provider.js";
+import { NetworkPolicy } from "./network-policy.js";
 import { RuntimeError, SineraPrincipalResolver } from "./principal.js";
 import { RuntimeStore } from "./runtime-store.js";
 import { createSineraAppPlugin } from "./sinera-app-plugin.js";
@@ -26,8 +27,14 @@ if (recoveredTurns > 0) {
 }
 
 const approvals = new ApprovalStore();
+const network = new NetworkPolicy({
+  timeoutMs: process.env.SINERA_PLUGIN_NETWORK_TIMEOUT_MS || 10_000,
+});
+if (apiBaseUrl) {
+  network.bind("sinera-app", [{ origin: apiBaseUrl, pathPrefixes: ["/v1/"] }]);
+}
 const tools = new ToolRegistry({ approvals });
-const plugins = new PluginRegistry({ tools });
+const plugins = new PluginRegistry({ tools, network });
 plugins.install(createSineraAppPlugin({ apiBaseUrl }));
 
 const model = new HttpModelProvider({
