@@ -1,0 +1,16 @@
+{
+  "name": "@sinera/agent-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "check:syntax": "node --check src/server.js",
+    "check:brand": "node scripts/check-brand.mjs",
+    "verify": "npm run check:syntax && npm test && npm run check:brand"
+  }
+}

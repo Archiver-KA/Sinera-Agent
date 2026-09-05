@@ -1,0 +1,26 @@
+name: Verify Sinera Agent
+
+on:
+  push:
+    branches:
+      - "feat/**"
+      - "fix/**"
+      - "test/**"
+      - "chore/**"
+      - "docs/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm run verify
