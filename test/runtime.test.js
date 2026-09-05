@@ -189,7 +189,7 @@ test("same idempotency key replays one accepted message without a second model c
   store.close();
 });
 
-test("same idempotency key cannot be rebound to different content", () => {
+test("same idempotency key cannot be rebound to different content", async () => {
   const { runtime, store } = createRuntime({
     model: {
       async complete({ signal }) {
@@ -205,7 +205,16 @@ test("same idempotency key cannot be rebound to different content", () => {
     () => runtime.sendMessage(principal, session.id, "different content", "request-0003"),
     (error) => error instanceof RuntimeError && error.code === "IDEMPOTENCY_CONFLICT" && error.status === 409,
   );
+
+  const terminal = new Promise((resolve) => {
+    const unsubscribe = store.subscribe(session.id, (event) => {
+      if (event.type !== "response.cancelled") return;
+      unsubscribe();
+      resolve(event);
+    });
+  });
   runtime.stop(principal, session.id);
+  await terminal;
   store.close();
 });
 
