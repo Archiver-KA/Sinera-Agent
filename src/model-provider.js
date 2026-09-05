@@ -124,30 +124,36 @@ export class HttpModelProvider {
     let sawChoice = false;
     const toolCalls = new Map();
 
-    for await (const data of readSseData(response.body)) {
-      if (data === "[DONE]") break;
+    try {
+      for await (const data of readSseData(response.body)) {
+        if (data === "[DONE]") break;
 
-      let body;
-      try {
-        body = JSON.parse(data);
-      } catch {
-        throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
-      }
-      if (body?.error) throw new RuntimeError("MODEL_UNAVAILABLE", 503);
+        let body;
+        try {
+          body = JSON.parse(data);
+        } catch {
+          throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
+        }
+        if (body?.error) throw new RuntimeError("MODEL_UNAVAILABLE", 503);
 
-      const choice = body?.choices?.[0];
-      if (!choice) continue;
-      sawChoice = true;
-      const delta = choice.delta ?? {};
+        const choice = body?.choices?.[0];
+        if (!choice) continue;
+        sawChoice = true;
+        const delta = choice.delta ?? {};
 
-      if (delta.content !== undefined && typeof delta.content !== "string") {
-        throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
+        if (delta.content !== undefined && typeof delta.content !== "string") {
+          throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
+        }
+        if (delta.content) {
+          content += delta.content;
+          yield { type: "text_delta", delta: delta.content };
+        }
+        applyToolDeltas(toolCalls, delta.tool_calls);
       }
-      if (delta.content) {
-        content += delta.content;
-        yield { type: "text_delta", delta: delta.content };
-      }
-      applyToolDeltas(toolCalls, delta.tool_calls);
+    } catch (cause) {
+      if (signal?.aborted) throw cause;
+      if (cause instanceof RuntimeError) throw cause;
+      throw new RuntimeError("MODEL_UNAVAILABLE", 503);
     }
 
     if (!sawChoice) throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
