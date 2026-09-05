@@ -1,17 +1,11 @@
 import { RuntimeError } from "./principal.js";
 
-async function readJson(url, authorization, signal) {
-  let response;
-  try {
-    response = await fetch(url, {
-      method: "GET",
-      headers: { Authorization: authorization, Accept: "application/json" },
-      signal,
-    });
-  } catch (cause) {
-    if (signal?.aborted) throw cause;
-    throw new RuntimeError("DEPENDENCY_UNAVAILABLE", 503);
-  }
+async function readJson(network, url, authorization, signal) {
+  const response = await network.fetch(url, {
+    method: "GET",
+    headers: { Authorization: authorization, Accept: "application/json" },
+    signal,
+  });
 
   if (!response.ok) {
     if (response.status === 401) throw new RuntimeError("UNAUTHENTICATED", 401);
@@ -33,11 +27,12 @@ export function createSineraAppPlugin({ apiBaseUrl }) {
   return {
     manifest: Object.freeze({
       id: "sinera-app",
-      version: "0.1.0",
+      version: "0.2.0",
       capabilities: ["account.read", "profile.read"],
+      permissions: { network: baseUrl ? ["sinera-app"] : [] },
     }),
 
-    setup({ tools }) {
+    setup({ tools, network }) {
       tools.register({
         name: "sinera_get_account",
         description: "Read the signed-in Sinera account summary.",
@@ -45,7 +40,7 @@ export function createSineraAppPlugin({ apiBaseUrl }) {
         inputSchema: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, context) {
           if (!baseUrl) throw new RuntimeError("DEPENDENCY_UNAVAILABLE", 503);
-          return readJson(`${baseUrl}/v1/me`, context.principal.authorization, context.signal);
+          return readJson(network, `${baseUrl}/v1/me`, context.principal.authorization, context.signal);
         },
       });
 
@@ -56,7 +51,12 @@ export function createSineraAppPlugin({ apiBaseUrl }) {
         inputSchema: { type: "object", properties: {}, additionalProperties: false },
         async execute(_args, context) {
           if (!baseUrl) throw new RuntimeError("DEPENDENCY_UNAVAILABLE", 503);
-          return readJson(`${baseUrl}/v1/me/profile`, context.principal.authorization, context.signal);
+          return readJson(
+            network,
+            `${baseUrl}/v1/me/profile`,
+            context.principal.authorization,
+            context.signal,
+          );
         },
       });
     },

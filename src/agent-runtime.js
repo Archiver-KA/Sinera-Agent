@@ -17,12 +17,6 @@ function publicSession(session, active) {
   };
 }
 
-function chunkText(text, size = 160) {
-  const chunks = [];
-  for (let index = 0; index < text.length; index += size) chunks.push(text.slice(index, index + size));
-  return chunks;
-}
-
 function modelToolCall(call) {
   return {
     id: call.id,
@@ -134,6 +128,7 @@ export class AgentRuntime {
       responseId: accepted.responseId,
       step: 0,
       signal: active.abortController.signal,
+      visibleContent: "",
     });
 
     return { accepted: true, responseId: accepted.responseId, replayed: false, status: "running" };
@@ -170,13 +165,13 @@ export class AgentRuntime {
         callId: pending.call.id,
         tool: pending.call.name,
       });
-      const content = "The requested action was not approved.";
-      for (const delta of chunkText(content)) {
-        this.events.append(approval.sessionId, "response.delta", {
-          responseId: pending.responseId,
-          delta,
-        });
-      }
+      const denial = "The requested action was not approved.";
+      const delta = pending.visibleContent ? `\n\n${denial}` : denial;
+      this.events.append(approval.sessionId, "response.delta", {
+        responseId: pending.responseId,
+        delta,
+      });
+      const content = pending.visibleContent + delta;
       this.store.finishResponse({
         sessionId: approval.sessionId,
         responseId: pending.responseId,
@@ -211,6 +206,40 @@ export class AgentRuntime {
     return messages;
   }
 
+  async *#modelEvents(input) {
+    if (typeof this.model.stream === "function") {
+      yield* this.model.stream(input);
+      return;
+    }
+    if (typeof this.model.complete !== "function") throw new RuntimeError("MODEL_UNCONFIGURED", 503);
+    const result = await this.model.complete(input);
+    if (result.content) yield { type: "text_delta", delta: result.content };
+    yield { type: "completed", content: result.content || "", toolCalls: result.toolCalls || [] };
+  }
+
+  async #runModel(sessionId, state) {
+    let completed = null;
+    for await (const event of this.#modelEvents({
+      messages: state.messages,
+      tools: this.tools.forModel(),
+      signal: state.signal,
+    })) {
+      if (event.type === "text_delta") {
+        if (typeof event.delta !== "string") throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
+        if (!event.delta) continue;
+        state.visibleContent += event.delta;
+        this.events.append(sessionId, "response.delta", {
+          responseId: state.responseId,
+          delta: event.delta,
+        });
+        continue;
+      }
+      if (event.type === "completed") completed = event;
+    }
+    if (!completed) throw new RuntimeError("MODEL_PROTOCOL_ERROR", 502);
+    return completed;
+  }
+
   async #resumeApproved(active, sessionId, principal, pending, signal) {
     try {
       const outcome = await this.tools.execute({
@@ -236,6 +265,7 @@ export class AgentRuntime {
         responseId: pending.responseId,
         step: pending.step,
         signal,
+        visibleContent: pending.visibleContent,
       });
     } catch (error) {
       this.#fail(active, sessionId, pending.responseId, error, signal);
@@ -245,11 +275,7 @@ export class AgentRuntime {
   async #continue(active, sessionId, principal, state) {
     try {
       for (let step = state.step; step < this.maxSteps; step += 1) {
-        const result = await this.model.complete({
-          messages: state.messages,
-          tools: this.tools.forModel(),
-          signal: state.signal,
-        });
+        const result = await this.#runModel(sessionId, state);
 
         if (result.toolCalls.length) {
           state.messages.push({
@@ -280,6 +306,7 @@ export class AgentRuntime {
                 messages: state.messages,
                 responseId: state.responseId,
                 step: step + 1,
+                visibleContent: state.visibleContent,
               };
               this.store.setCommandState(state.responseId, "waiting_approval");
               this.events.append(sessionId, "approval.required", {
@@ -304,16 +331,12 @@ export class AgentRuntime {
           continue;
         }
 
-        const content = result.content || "";
-        for (const delta of chunkText(content)) {
-          this.events.append(sessionId, "response.delta", { responseId: state.responseId, delta });
-        }
         this.store.finishResponse({
           sessionId,
           responseId: state.responseId,
           status: "completed",
           type: "response.completed",
-          data: { content },
+          data: { content: state.visibleContent },
         });
         active.running = false;
         active.abortController = null;

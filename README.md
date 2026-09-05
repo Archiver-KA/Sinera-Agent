@@ -13,6 +13,7 @@ The repository owns the Agent session/event protocol, model adapter, tool regist
 - Message acceptance is idempotent and persisted before model interaction starts.
 - Interrupted turns fail closed after restart; they are not silently replayed.
 - Provider/model credentials are server-only.
+- Installed plugins receive scoped network capabilities; the native App plugin cannot use its runtime network client outside the configured Sinera `/v1/` origin/path.
 - `npm run check:brand` rejects forbidden upstream-brand tokens in repository paths and text content.
 
 ## Current foundation
@@ -26,14 +27,16 @@ Implemented:
 - SSE replay and live events;
 - restart recovery for interrupted turns;
 - response cancellation;
-- provider-neutral model adapter;
+- provider-neutral true model token streaming;
+- streamed tool-call fragment assembly;
 - Sinera plugin registry;
+- scoped plugin network policy with timeout and redirect blocking;
 - read-only account/profile native plugin;
 - explicit write-tool approval state machine;
 - brand gate;
 - Node test suite.
 
-Current deployment constraint: run one Agent process for one runtime database authority. Write-tool effects still require their own idempotency contract at the target Sinera `/v1` command boundary before write plugins are enabled.
+Current deployment constraint: run one Agent process for one runtime database authority. Write-tool effects still require their own idempotency contract at the target Sinera `/v1` command boundary before write plugins are enabled. Dynamic untrusted plugin code is not enabled; same-process plugin code is trusted installation code, not a sandbox boundary.
 
 ## Runtime
 
@@ -47,6 +50,8 @@ npm start
 ```
 
 The default persistent database path is `./data/sinera-agent.sqlite`; configure `SINERA_AGENT_DB_PATH` to a mounted persistent volume in deployment.
+
+The model endpoint must support streaming chat-completions-compatible SSE. Plugin network calls use `SINERA_PLUGIN_NETWORK_TIMEOUT_MS` and exact runtime-bound scopes.
 
 Health:
 
@@ -73,7 +78,8 @@ All Agent routes require the same Sinera Bearer token used by the current app. T
 
 ## Documentation
 
-- `docs/ARCHITECTURE.md` — authority boundaries, durable event/idempotency protocol, plugin model, approval ordering, production blockers.
+- `docs/ARCHITECTURE.md` — authority boundaries, durable event/idempotency protocol, model streaming, plugin network policy, approval ordering, production blockers.
+- `docs/PLUGIN_SDK.md` — trusted plugin manifest, tool registration, network scopes, and plugin security boundary.
 - `docs/SINERA_APP_INTEGRATION.md` — exact integration plan for `Archiver-KA/sinera-app`, including idempotent browser submission and event mapping for `ConversationWorkspace.jsx`.
 
 ## Development

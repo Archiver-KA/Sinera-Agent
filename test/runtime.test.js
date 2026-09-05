@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { ApprovalStore } from "../src/approval-store.js";
 import { AgentRuntime } from "../src/agent-runtime.js";
+import { NetworkPolicy } from "../src/network-policy.js";
 import { RuntimeError, SineraPrincipalResolver } from "../src/principal.js";
 import { RuntimeStore } from "../src/runtime-store.js";
 import { PluginRegistry, ToolRegistry } from "../src/tool-registry.js";
@@ -19,7 +20,8 @@ const principal = Object.freeze({
 function createRuntime({ store = new RuntimeStore(), model } = {}) {
   const approvals = new ApprovalStore();
   const tools = new ToolRegistry({ approvals });
-  const plugins = new PluginRegistry({ tools });
+  const network = new NetworkPolicy({ fetchImpl: async () => new Response(null, { status: 503 }) });
+  const plugins = new PluginRegistry({ tools, network });
   const selectedModel =
     model ??
     ({
@@ -128,6 +130,41 @@ test("agent runtime emits durable append-only user and response events", async (
   store.close();
 });
 
+test("agent runtime commits streamed deltas before model completion", async () => {
+  let release;
+  const hold = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { runtime, store } = createRuntime({
+    model: {
+      async *stream() {
+        yield { type: "text_delta", delta: "first" };
+        await hold;
+        yield { type: "text_delta", delta: " second" };
+        yield { type: "completed", content: "first second", toolCalls: [] };
+      },
+    },
+  });
+  const session = runtime.createSession(principal);
+  runtime.sendMessage(principal, session.id, "stream it", "request-stream-1");
+
+  await new Promise((resolve) => setImmediate(resolve));
+  const partial = store.replay(session.id);
+  assert.equal(partial.some((event) => event.type === "response.delta" && event.delta === "first"), true);
+  assert.equal(partial.some((event) => event.type === "response.completed"), false);
+
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const completed = store.replay(session.id);
+  assert.deepEqual(
+    completed.filter((event) => event.type === "response.delta").map((event) => event.delta),
+    ["first", " second"],
+  );
+  assert.equal(completed.at(-1).type, "response.completed");
+  assert.equal(completed.at(-1).content, "first second");
+  store.close();
+});
+
 test("same idempotency key replays one accepted message without a second model call", async () => {
   let modelCalls = 0;
   const { runtime, store } = createRuntime({
@@ -152,7 +189,7 @@ test("same idempotency key replays one accepted message without a second model c
   store.close();
 });
 
-test("same idempotency key cannot be rebound to different content", () => {
+test("same idempotency key cannot be rebound to different content", async () => {
   const { runtime, store } = createRuntime({
     model: {
       async complete({ signal }) {
@@ -168,7 +205,17 @@ test("same idempotency key cannot be rebound to different content", () => {
     () => runtime.sendMessage(principal, session.id, "different content", "request-0003"),
     (error) => error instanceof RuntimeError && error.code === "IDEMPOTENCY_CONFLICT" && error.status === 409,
   );
+
+  const terminal = new Promise((resolve) => {
+    const unsubscribe = store.subscribe(session.id, (event) => {
+      if (event.type !== "response.cancelled") return;
+      unsubscribe();
+      resolve(event);
+    });
+  });
   runtime.stop(principal, session.id);
+  await terminal;
+  store.close();
 });
 
 test("durable store survives reopen and fails interrupted turns closed", () => {
