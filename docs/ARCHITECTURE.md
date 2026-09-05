@@ -59,9 +59,24 @@ A write approval is bound to:
 
 An approved record is consumed once. Reusing it for another call, arguments object, user, tool, or session fails closed.
 
-## 4. Session event log
+## 4. Durable session and event authority
 
-The in-process event log is the current source of truth for one Agent process. Events are append-only and carry a monotonically increasing `sequence` per session.
+`RuntimeStore` is the single source of truth for Agent sessions, conversation events, and accepted message commands. It uses SQLite from Node 24 and is opened by one Agent runtime process.
+
+The database contains three authoritative tables:
+
+```text
+sessions
+  -> Agent session owner + timestamps
+
+events
+  -> append-only ordered event stream
+
+message_commands
+  -> idempotency claim + response lifecycle
+```
+
+Events carry a monotonically increasing `sequence` per session. Sequence allocation and insert occur inside `BEGIN IMMEDIATE` transactions so two accepted writes cannot claim the same sequence.
 
 Initial event types:
 
@@ -81,21 +96,87 @@ approval.approved
 approval.denied
 ```
 
-SSE uses the event ID `{sessionId}:{sequence}`. Clients may reconnect with `Last-Event-ID` or `?after=<sequence>` and receive all later events before subscribing to live events.
+SSE uses the event ID `{sessionId}:{sequence}`. Clients may reconnect with `Last-Event-ID` or `?after=<sequence>` and receive all later persisted events before subscribing to live events.
 
-Current persistence is intentionally memory-only. A durable event repository is required before multi-instance or restart-safe production deployment. It must preserve the same append-only ordering and must not create a second conversation lifecycle.
+The database path is configured by:
 
-## 5. Plugin contract
+```text
+SINERA_AGENT_DB_PATH
+```
 
-Plugins register through `PluginRegistry.install()` and receive only the Sinera tool registry.
+The default is `./data/sinera-agent.sqlite`. Database files are not tracked by Git.
 
-A plugin manifest declares:
+### Restart invariant
+
+A process restart must never silently re-run an in-flight model/tool turn. On startup, every persisted message command still in `running` or `waiting_approval` is atomically transitioned to `failed` and receives:
+
+```text
+response.failed
+code = RUNTIME_RESTARTED
+```
+
+This intentionally prefers an explicit failed turn over duplicate external effects. The UI may let the user retry intentionally with a new idempotency key.
+
+Pending approval records themselves remain process-local in this slice. A restart therefore fails the associated turn closed; it never recreates or auto-approves the pending action.
+
+## 5. Message command idempotency
+
+`POST /v1/agent/sessions/:sessionId/messages` requires:
+
+```http
+Idempotency-Key: <8..128 chars>
+```
+
+Allowed key characters are ASCII letters, digits, `.`, `_`, `:`, and `-`.
+
+The key is scoped to one session. The runtime stores a SHA-256 digest of the normalized message content.
+
+Acceptance is one SQLite transaction:
+
+```text
+verify session owner
+  -> find same idempotency key
+  -> reject key/payload mismatch
+  -> reject another active command
+  -> insert command claim
+  -> update session timestamp
+  -> append message.user
+  -> append response.started
+  -> COMMIT
+  -> start model interaction
+```
+
+Effects occur only after the durable claim is committed.
+
+Retry behavior:
+
+- same key + same content: return the original `responseId`; no second `message.user`, `response.started`, or model call;
+- same key + different content: `409 IDEMPOTENCY_CONFLICT`;
+- different key while another command is `running` or `waiting_approval`: `409 CONFLICT`.
+
+Terminal response events and the message-command terminal state are committed atomically. This prevents restart recovery from appending a false failure after a response was already completed.
+
+## 6. Plugin contract and network capability
+
+Plugins register through `PluginRegistry.install()` and receive a bounded Sinera context:
+
+```js
+{
+  tools,
+  network
+}
+```
+
+A plugin manifest declares public capabilities and required network scopes:
 
 ```js
 {
   id: "sinera-app",
-  version: "0.1.0",
-  capabilities: ["account.read", "profile.read"]
+  version: "0.2.0",
+  capabilities: ["account.read", "profile.read"],
+  permissions: {
+    network: ["sinera-app"]
+  }
 }
 ```
 
@@ -113,14 +194,40 @@ A tool declares an explicit effect:
 
 `effect: "write"` is never equivalent to permission. It only activates the mandatory approval state machine. Domain authorization still belongs to the target Sinera `/v1` endpoint.
 
+### Network scope binding
+
+Network authority is configured by the runtime, not chosen by model output or tool arguments.
+
+For the native App plugin the runtime binds:
+
+```text
+scope: sinera-app
+origin: SINERA_APP_API_BASE_URL
+path prefix: /v1/
+```
+
+The plugin receives a network client restricted to the scopes in its manifest. The client enforces:
+
+- exact HTTP(S) origin match;
+- configured path prefixes;
+- no URL credentials;
+- `redirect: manual` and rejection of 3xx responses;
+- bounded request time through `SINERA_PLUGIN_NETWORK_TIMEOUT_MS`.
+
+The native plugin does not call global `fetch`; its account/profile tools use the scoped client.
+
 The initial native plugin exposes only read operations:
 
 - `sinera_get_account` -> `GET /v1/me`
 - `sinera_get_profile` -> `GET /v1/me/profile`
 
-No write tool ships enabled in the foundation slice.
+No write tool ships enabled in the foundation slices.
 
-## 6. Model boundary
+### Trust boundary
+
+`NetworkPolicy` is a capability contract for trusted installed plugins. It is **not** an in-process sandbox: arbitrary JavaScript running in the same process could import other Node APIs or use global networking directly. Therefore dynamic/untrusted plugin code is not loaded by this runtime. Untrusted plugin execution requires an isolated process/worker boundary with independently enforced IPC and network permissions.
+
+## 7. Model streaming boundary
 
 The model adapter is configured only by:
 
@@ -128,13 +235,33 @@ The model adapter is configured only by:
 SINERA_MODEL_ENDPOINT
 SINERA_MODEL_API_KEY
 SINERA_MODEL_ID
+SINERA_MODEL_TIMEOUT_MS
 ```
 
-The runtime sends a chat-completions compatible request with Sinera-owned system instructions and tool schemas. Provider identity is not part of the public Agent protocol, package namespace, event names, plugin IDs, or UI contract.
+The runtime sends a streaming chat-completions-compatible request with Sinera-owned system instructions and tool schemas:
 
-The initial adapter requests one complete model message and then projects response text into `response.delta` events. Replacing it with true upstream token streaming must not change the external event contract.
+```text
+stream = true
+Accept = text/event-stream
+```
 
-## 7. Public API
+Provider identity is not part of the public Agent protocol, package namespace, event names, plugin IDs, or UI contract.
+
+The adapter parses SSE incrementally. Text fragments are yielded immediately as `text_delta`; streamed tool-call name/argument fragments are accumulated by call index and validated only when the model turn completes.
+
+`AgentRuntime` persists each text fragment immediately as:
+
+```text
+response.delta
+```
+
+It does not wait for the complete provider message. `response.completed.content` is the exact concatenation of the visible deltas across the whole Agent turn, including turns that pass through tools or approval.
+
+The model adapter retains `complete()` only as an internal compatibility wrapper over the streaming implementation. The Agent runtime itself prefers `stream()`.
+
+Transport/protocol failures are projected to stable Sinera error codes; provider response bodies are not surfaced to the browser.
+
+## 8. Public API
 
 ```http
 GET  /health
@@ -151,21 +278,23 @@ POST /v1/agent/approvals/:approvalId
 
 All `/v1/agent/*` routes require the Sinera Bearer token and verify it through `/v1/me`.
 
-## 8. Brand gate
+## 9. Brand gate
 
 `npm run check:brand` scans repository paths and text contents for forbidden upstream-brand tokens. The tokens are assembled inside the scanner so the forbidden spellings are not themselves stored in the repository.
 
 This gate is part of `npm run verify` and CI. Product/runtime naming is Sinera-only.
 
-## 9. Production blockers after this foundation
+## 10. Production blockers after W3
 
 Before production cutover:
 
-1. replace memory event/session storage with a durable single-writer repository;
-2. add bounded idempotency for accepted message commands and write-tool effects;
-3. add production telemetry without prompt/token/secret leakage;
-4. add a real plugin allowlist/configuration store;
-5. add per-plugin network policy and timeouts;
-6. add true model streaming behind the unchanged event protocol;
-7. add load, reconnect, replay, cancellation, and multi-instance tests;
+1. add idempotency contracts for every write-tool effect at the target Sinera `/v1` command boundary;
+2. add production telemetry without prompt/token/secret leakage;
+3. add a durable plugin allowlist/configuration store;
+4. isolate any future untrusted/dynamic plugin code outside the Agent process and enforce capabilities at the IPC boundary;
+5. add provider capability/configuration validation before accepting traffic;
+6. add load, reconnect, replay, cancellation, corruption/recovery, streaming-fragment, and SQLite lock-contention tests;
+7. define multi-instance deployment before running more than one Agent process against one logical runtime authority;
 8. enable write tools only after their target `/v1` domain contracts and approval UI are verified.
+
+Until item 7 is closed, deployment is intentionally one Agent process per runtime database authority.

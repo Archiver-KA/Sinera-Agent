@@ -6,6 +6,12 @@ function assertToolName(name) {
   }
 }
 
+function networkPermissions(manifest) {
+  const network = manifest?.permissions?.network ?? [];
+  if (!Array.isArray(network)) throw new Error(`Plugin ${manifest.id} network permissions must be an array`);
+  return Object.freeze([...new Set(network.map((value) => String(value || "").trim()).filter(Boolean))]);
+}
+
 export class ToolRegistry {
   #tools = new Map();
 
@@ -83,8 +89,9 @@ export class ToolRegistry {
 export class PluginRegistry {
   #plugins = new Map();
 
-  constructor({ tools }) {
+  constructor({ tools, network }) {
     this.tools = tools;
+    this.network = network;
   }
 
   install(plugin) {
@@ -95,8 +102,21 @@ export class PluginRegistry {
     if (this.#plugins.has(manifest.id)) throw new Error(`Duplicate plugin: ${manifest.id}`);
     if (typeof plugin.setup !== "function") throw new Error(`Plugin ${manifest.id} has no setup()`);
 
-    plugin.setup({ tools: this.tools });
-    this.#plugins.set(manifest.id, Object.freeze({ ...manifest }));
+    const allowedNetwork = networkPermissions(manifest);
+    const network = this.network?.client(allowedNetwork);
+    if (!network) throw new Error("Plugin registry requires a network policy");
+
+    plugin.setup(Object.freeze({ tools: this.tools, network }));
+    this.#plugins.set(
+      manifest.id,
+      Object.freeze({
+        ...manifest,
+        permissions: Object.freeze({
+          ...(manifest.permissions ?? {}),
+          network: allowedNetwork,
+        }),
+      }),
+    );
   }
 
   list() {

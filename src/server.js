@@ -1,9 +1,10 @@
 import http from "node:http";
 import { ApprovalStore } from "./approval-store.js";
 import { AgentRuntime } from "./agent-runtime.js";
-import { EventStore } from "./event-store.js";
 import { HttpModelProvider } from "./model-provider.js";
+import { NetworkPolicy } from "./network-policy.js";
 import { RuntimeError, SineraPrincipalResolver } from "./principal.js";
+import { RuntimeStore } from "./runtime-store.js";
 import { createSineraAppPlugin } from "./sinera-app-plugin.js";
 import { PluginRegistry, ToolRegistry } from "./tool-registry.js";
 
@@ -17,10 +18,23 @@ const allowedOrigins = new Set(
     .filter(Boolean),
 );
 
+const store = new RuntimeStore({
+  filename: process.env.SINERA_AGENT_DB_PATH || "./data/sinera-agent.sqlite",
+});
+const recoveredTurns = store.recoverInterruptedCommands();
+if (recoveredTurns > 0) {
+  console.warn(JSON.stringify({ kind: "sinera.agent.recovered_interrupted_turns", count: recoveredTurns }));
+}
+
 const approvals = new ApprovalStore();
-const events = new EventStore();
+const network = new NetworkPolicy({
+  timeoutMs: process.env.SINERA_PLUGIN_NETWORK_TIMEOUT_MS || 10_000,
+});
+if (apiBaseUrl) {
+  network.bind("sinera-app", [{ origin: apiBaseUrl, pathPrefixes: ["/v1/"] }]);
+}
 const tools = new ToolRegistry({ approvals });
-const plugins = new PluginRegistry({ tools });
+const plugins = new PluginRegistry({ tools, network });
 plugins.install(createSineraAppPlugin({ apiBaseUrl }));
 
 const model = new HttpModelProvider({
@@ -35,7 +49,7 @@ const runtime = new AgentRuntime({
   tools,
   plugins,
   approvals,
-  events,
+  store,
   maxSteps: process.env.SINERA_MAX_AGENT_STEPS,
 });
 
@@ -46,8 +60,8 @@ function corsHeaders(req) {
   return {
     "Access-Control-Allow-Origin": origin,
     Vary: "Origin",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, Last-Event-ID",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   };
 }
 
@@ -107,6 +121,16 @@ async function authenticate(req) {
   return principals.resolve(req.headers.authorization);
 }
 
+function historySession(principal, summary) {
+  const current = runtime.getSession(principal, summary.id);
+  return {
+    ...current,
+    title: summary.title,
+    lastMessage: summary.lastMessage,
+    lastAt: summary.lastAt,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   let cors = {};
   try {
@@ -137,7 +161,10 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (req.method === "GET") {
-        writeJson(res, 200, { sessions: runtime.listSessions(principal) }, cors);
+        const sessions = store
+          .listSessionSummaries(principal.applicationUserId)
+          .map((summary) => historySession(principal, summary));
+        writeJson(res, 200, { sessions }, cors);
         return;
       }
     }
@@ -147,13 +174,35 @@ const server = http.createServer(async (req, res) => {
       const [, sessionId, action] = sessionMatch;
 
       if (!action && req.method === "GET") {
-        writeJson(res, 200, runtime.getSession(principal, sessionId), cors);
+        runtime.assertOwnedSession(principal, sessionId);
+        const summary = store.getSessionSummary(sessionId);
+        if (!summary) throw new RuntimeError("NOT_FOUND", 404);
+        writeJson(res, 200, historySession(principal, summary), cors);
+        return;
+      }
+
+      if (!action && req.method === "DELETE") {
+        const current = runtime.getSession(principal, sessionId);
+        if (current.state !== "idle") throw new RuntimeError("CONFLICT", 409);
+        const outcome = store.deleteSession({
+          sessionId,
+          userId: principal.applicationUserId,
+        });
+        if (outcome.kind === "not_found") throw new RuntimeError("NOT_FOUND", 404);
+        if (outcome.kind === "busy") throw new RuntimeError("CONFLICT", 409);
+        writeJson(res, 200, { deleted: true, sessionId }, cors);
         return;
       }
 
       if (action === "messages" && req.method === "POST") {
         const body = await readJson(req);
-        writeJson(res, 202, runtime.sendMessage(principal, sessionId, body.content), cors);
+        const idempotencyKey = String(req.headers["idempotency-key"] || "");
+        writeJson(
+          res,
+          202,
+          runtime.sendMessage(principal, sessionId, body.content, idempotencyKey),
+          cors,
+        );
         return;
       }
 
@@ -172,8 +221,8 @@ const server = http.createServer(async (req, res) => {
         });
         res.write(": connected\n\n");
         const after = parseAfterSequence(req, sessionId, url);
-        for (const event of events.replay(sessionId, after)) writeSse(res, event);
-        const unsubscribe = events.subscribe(sessionId, (event) => writeSse(res, event));
+        for (const event of store.replay(sessionId, after)) writeSse(res, event);
+        const unsubscribe = store.subscribe(sessionId, (event) => writeSse(res, event));
         const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
         req.on("close", () => {
           clearInterval(heartbeat);
@@ -197,6 +246,18 @@ const server = http.createServer(async (req, res) => {
     else res.end();
   }
 });
+
+function shutdown(signal) {
+  console.log(JSON.stringify({ kind: "sinera.agent.stopping", signal }));
+  server.close(() => {
+    store.close();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(port, host, () => {
   console.log(JSON.stringify({ kind: "sinera.agent.started", host, port }));
