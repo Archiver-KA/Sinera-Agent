@@ -28,6 +28,21 @@ function eventFromRow(row) {
   });
 }
 
+function parseEventData(row) {
+  if (!row) return null;
+  try {
+    return JSON.parse(row.data_json || "{}");
+  } catch {
+    return null;
+  }
+}
+
+function historyTitle(content) {
+  const text = typeof content === "string" ? content.trim() : "";
+  if (!text) return "New conversation";
+  return text.length > 72 ? `${text.slice(0, 72).trim()}…` : text;
+}
+
 export class RuntimeStore {
   #db;
   #subscribers = new Map();
@@ -117,6 +132,42 @@ export class RuntimeStore {
     }
   }
 
+  #summary(session) {
+    if (!session) return null;
+    const firstUser = parseEventData(
+      this.#db
+        .prepare(
+          "SELECT data_json FROM events WHERE session_id = ? AND type = 'message.user' ORDER BY sequence ASC LIMIT 1",
+        )
+        .get(session.id),
+    );
+    const lastUser = parseEventData(
+      this.#db
+        .prepare(
+          "SELECT data_json FROM events WHERE session_id = ? AND type = 'message.user' ORDER BY sequence DESC LIMIT 1",
+        )
+        .get(session.id),
+    );
+    const lastResponse = parseEventData(
+      this.#db
+        .prepare(
+          "SELECT data_json FROM events WHERE session_id = ? AND type = 'response.completed' ORDER BY sequence DESC LIMIT 1",
+        )
+        .get(session.id),
+    );
+    return {
+      ...session,
+      title: historyTitle(firstUser?.content),
+      lastMessage:
+        typeof lastResponse?.content === "string" && lastResponse.content.trim()
+          ? lastResponse.content.trim()
+          : typeof lastUser?.content === "string"
+            ? lastUser.content.trim()
+            : "",
+      lastAt: session.updatedAt,
+    };
+  }
+
   close() {
     this.#db.close();
   }
@@ -139,11 +190,36 @@ export class RuntimeStore {
     return sessionFromRow(this.#db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId));
   }
 
+  getSessionSummary(sessionId) {
+    return this.#summary(this.getSession(sessionId));
+  }
+
   listSessions(userId) {
     return this.#db
       .prepare("SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC, id DESC")
       .all(userId)
       .map(sessionFromRow);
+  }
+
+  listSessionSummaries(userId) {
+    return this.listSessions(userId).map((session) => this.#summary(session));
+  }
+
+  deleteSession({ sessionId, userId }) {
+    const result = this.#transaction(() => {
+      const session = this.getSession(sessionId);
+      if (!session || session.userId !== userId) return { kind: "not_found" };
+      const active = this.#db
+        .prepare(
+          "SELECT 1 AS active FROM message_commands WHERE session_id = ? AND status IN ('running', 'waiting_approval') LIMIT 1",
+        )
+        .get(sessionId);
+      if (active) return { kind: "busy" };
+      const deleted = this.#db.prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?").run(sessionId, userId);
+      return Number(deleted.changes) === 1 ? { kind: "deleted" } : { kind: "not_found" };
+    });
+    if (result.kind === "deleted") this.#subscribers.delete(sessionId);
+    return result;
   }
 
   append(sessionId, type, data = {}) {

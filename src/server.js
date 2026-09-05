@@ -61,7 +61,7 @@ function corsHeaders(req) {
     "Access-Control-Allow-Origin": origin,
     Vary: "Origin",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, Last-Event-ID",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   };
 }
 
@@ -121,6 +121,16 @@ async function authenticate(req) {
   return principals.resolve(req.headers.authorization);
 }
 
+function historySession(principal, summary) {
+  const current = runtime.getSession(principal, summary.id);
+  return {
+    ...current,
+    title: summary.title,
+    lastMessage: summary.lastMessage,
+    lastAt: summary.lastAt,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   let cors = {};
   try {
@@ -151,7 +161,10 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (req.method === "GET") {
-        writeJson(res, 200, { sessions: runtime.listSessions(principal) }, cors);
+        const sessions = store
+          .listSessionSummaries(principal.applicationUserId)
+          .map((summary) => historySession(principal, summary));
+        writeJson(res, 200, { sessions }, cors);
         return;
       }
     }
@@ -161,7 +174,23 @@ const server = http.createServer(async (req, res) => {
       const [, sessionId, action] = sessionMatch;
 
       if (!action && req.method === "GET") {
-        writeJson(res, 200, runtime.getSession(principal, sessionId), cors);
+        runtime.assertOwnedSession(principal, sessionId);
+        const summary = store.getSessionSummary(sessionId);
+        if (!summary) throw new RuntimeError("NOT_FOUND", 404);
+        writeJson(res, 200, historySession(principal, summary), cors);
+        return;
+      }
+
+      if (!action && req.method === "DELETE") {
+        const current = runtime.getSession(principal, sessionId);
+        if (current.state !== "idle") throw new RuntimeError("CONFLICT", 409);
+        const outcome = store.deleteSession({
+          sessionId,
+          userId: principal.applicationUserId,
+        });
+        if (outcome.kind === "not_found") throw new RuntimeError("NOT_FOUND", 404);
+        if (outcome.kind === "busy") throw new RuntimeError("CONFLICT", 409);
+        writeJson(res, 200, { deleted: true, sessionId }, cors);
         return;
       }
 
