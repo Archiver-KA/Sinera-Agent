@@ -156,17 +156,27 @@ Retry behavior:
 
 Terminal response events and the message-command terminal state are committed atomically. This prevents restart recovery from appending a false failure after a response was already completed.
 
-## 6. Plugin contract
+## 6. Plugin contract and network capability
 
-Plugins register through `PluginRegistry.install()` and receive only the Sinera tool registry.
+Plugins register through `PluginRegistry.install()` and receive a bounded Sinera context:
 
-A plugin manifest declares:
+```js
+{
+  tools,
+  network
+}
+```
+
+A plugin manifest declares public capabilities and required network scopes:
 
 ```js
 {
   id: "sinera-app",
-  version: "0.1.0",
-  capabilities: ["account.read", "profile.read"]
+  version: "0.2.0",
+  capabilities: ["account.read", "profile.read"],
+  permissions: {
+    network: ["sinera-app"]
+  }
 }
 ```
 
@@ -184,6 +194,28 @@ A tool declares an explicit effect:
 
 `effect: "write"` is never equivalent to permission. It only activates the mandatory approval state machine. Domain authorization still belongs to the target Sinera `/v1` endpoint.
 
+### Network scope binding
+
+Network authority is configured by the runtime, not chosen by model output or tool arguments.
+
+For the native App plugin the runtime binds:
+
+```text
+scope: sinera-app
+origin: SINERA_APP_API_BASE_URL
+path prefix: /v1/
+```
+
+The plugin receives a network client restricted to the scopes in its manifest. The client enforces:
+
+- exact HTTP(S) origin match;
+- configured path prefixes;
+- no URL credentials;
+- `redirect: manual` and rejection of 3xx responses;
+- bounded request time through `SINERA_PLUGIN_NETWORK_TIMEOUT_MS`.
+
+The native plugin does not call global `fetch`; its account/profile tools use the scoped client.
+
 The initial native plugin exposes only read operations:
 
 - `sinera_get_account` -> `GET /v1/me`
@@ -191,7 +223,11 @@ The initial native plugin exposes only read operations:
 
 No write tool ships enabled in the foundation slices.
 
-## 7. Model boundary
+### Trust boundary
+
+`NetworkPolicy` is a capability contract for trusted installed plugins. It is **not** an in-process sandbox: arbitrary JavaScript running in the same process could import other Node APIs or use global networking directly. Therefore dynamic/untrusted plugin code is not loaded by this runtime. Untrusted plugin execution requires an isolated process/worker boundary with independently enforced IPC and network permissions.
+
+## 7. Model streaming boundary
 
 The model adapter is configured only by:
 
@@ -199,11 +235,31 @@ The model adapter is configured only by:
 SINERA_MODEL_ENDPOINT
 SINERA_MODEL_API_KEY
 SINERA_MODEL_ID
+SINERA_MODEL_TIMEOUT_MS
 ```
 
-The runtime sends a chat-completions compatible request with Sinera-owned system instructions and tool schemas. Provider identity is not part of the public Agent protocol, package namespace, event names, plugin IDs, or UI contract.
+The runtime sends a streaming chat-completions-compatible request with Sinera-owned system instructions and tool schemas:
 
-The initial adapter requests one complete model message and then projects response text into `response.delta` events. Replacing it with true upstream token streaming must not change the external event contract.
+```text
+stream = true
+Accept = text/event-stream
+```
+
+Provider identity is not part of the public Agent protocol, package namespace, event names, plugin IDs, or UI contract.
+
+The adapter parses SSE incrementally. Text fragments are yielded immediately as `text_delta`; streamed tool-call name/argument fragments are accumulated by call index and validated only when the model turn completes.
+
+`AgentRuntime` persists each text fragment immediately as:
+
+```text
+response.delta
+```
+
+It does not wait for the complete provider message. `response.completed.content` is the exact concatenation of the visible deltas across the whole Agent turn, including turns that pass through tools or approval.
+
+The model adapter retains `complete()` only as an internal compatibility wrapper over the streaming implementation. The Agent runtime itself prefers `stream()`.
+
+Transport/protocol failures are projected to stable Sinera error codes; provider response bodies are not surfaced to the browser.
 
 ## 8. Public API
 
@@ -228,16 +284,16 @@ All `/v1/agent/*` routes require the Sinera Bearer token and verify it through `
 
 This gate is part of `npm run verify` and CI. Product/runtime naming is Sinera-only.
 
-## 10. Production blockers after durable storage
+## 10. Production blockers after W3
 
 Before production cutover:
 
 1. add idempotency contracts for every write-tool effect at the target Sinera `/v1` command boundary;
 2. add production telemetry without prompt/token/secret leakage;
-3. add a real plugin allowlist/configuration store;
-4. add per-plugin network policy and timeouts;
-5. add true model streaming behind the unchanged event protocol;
-6. add load, reconnect, replay, cancellation, corruption/recovery, and SQLite lock-contention tests;
+3. add a durable plugin allowlist/configuration store;
+4. isolate any future untrusted/dynamic plugin code outside the Agent process and enforce capabilities at the IPC boundary;
+5. add provider capability/configuration validation before accepting traffic;
+6. add load, reconnect, replay, cancellation, corruption/recovery, streaming-fragment, and SQLite lock-contention tests;
 7. define multi-instance deployment before running more than one Agent process against one logical runtime authority;
 8. enable write tools only after their target `/v1` domain contracts and approval UI are verified.
 
