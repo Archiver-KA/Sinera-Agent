@@ -1,0 +1,203 @@
+import http from "node:http";
+import { ApprovalStore } from "./approval-store.js";
+import { AgentRuntime } from "./agent-runtime.js";
+import { EventStore } from "./event-store.js";
+import { HttpModelProvider } from "./model-provider.js";
+import { RuntimeError, SineraPrincipalResolver } from "./principal.js";
+import { createSineraAppPlugin } from "./sinera-app-plugin.js";
+import { PluginRegistry, ToolRegistry } from "./tool-registry.js";
+
+const host = process.env.SINERA_AGENT_HOST || "127.0.0.1";
+const port = Number(process.env.SINERA_AGENT_PORT || 8788);
+const apiBaseUrl = String(process.env.SINERA_APP_API_BASE_URL || "").replace(/\/+$/, "");
+const allowedOrigins = new Set(
+  String(process.env.SINERA_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
+
+const approvals = new ApprovalStore();
+const events = new EventStore();
+const tools = new ToolRegistry({ approvals });
+const plugins = new PluginRegistry({ tools });
+plugins.install(createSineraAppPlugin({ apiBaseUrl }));
+
+const model = new HttpModelProvider({
+  endpoint: process.env.SINERA_MODEL_ENDPOINT,
+  apiKey: process.env.SINERA_MODEL_API_KEY,
+  model: process.env.SINERA_MODEL_ID,
+  timeoutMs: process.env.SINERA_MODEL_TIMEOUT_MS,
+});
+const principals = new SineraPrincipalResolver({ baseUrl: apiBaseUrl });
+const runtime = new AgentRuntime({
+  model,
+  tools,
+  plugins,
+  approvals,
+  events,
+  maxSteps: process.env.SINERA_MAX_AGENT_STEPS,
+});
+
+function corsHeaders(req) {
+  const origin = String(req.headers.origin || "");
+  if (!origin) return {};
+  if (!allowedOrigins.has(origin)) throw new RuntimeError("FORBIDDEN", 403);
+  return {
+    "Access-Control-Allow-Origin": origin,
+    Vary: "Origin",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  };
+}
+
+function writeJson(res, status, body, headers = {}) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+    ...headers,
+  });
+  res.end(payload);
+}
+
+function writeError(res, error, headers = {}) {
+  const known = error instanceof RuntimeError;
+  writeJson(
+    res,
+    known ? error.status : 500,
+    { error: { code: known ? error.code : "INTERNAL_ERROR" } },
+    headers,
+  );
+}
+
+async function readJson(req, maxBytes = 64 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) throw new RuntimeError("PAYLOAD_TOO_LARGE", 413);
+    chunks.push(chunk);
+  }
+  if (size === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new RuntimeError("INVALID_REQUEST", 400);
+  }
+}
+
+function parseAfterSequence(req, sessionId, url) {
+  const explicit = Number(url.searchParams.get("after") || 0);
+  if (Number.isSafeInteger(explicit) && explicit >= 0) return explicit;
+  const lastId = String(req.headers["last-event-id"] || "");
+  const prefix = `${sessionId}:`;
+  if (!lastId.startsWith(prefix)) return 0;
+  const sequence = Number(lastId.slice(prefix.length));
+  return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : 0;
+}
+
+function writeSse(res, event) {
+  res.write(`id: ${event.id}\n`);
+  res.write(`event: ${event.type}\n`);
+  res.write(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+async function authenticate(req) {
+  return principals.resolve(req.headers.authorization);
+}
+
+const server = http.createServer(async (req, res) => {
+  let cors = {};
+  try {
+    cors = corsHeaders(req);
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (req.method === "GET" && url.pathname === "/health") {
+      writeJson(res, 200, { status: "ok", service: "sinera-agent", apiVersion: "v1" }, cors);
+      return;
+    }
+
+    if (!url.pathname.startsWith("/v1/agent/")) throw new RuntimeError("NOT_FOUND", 404);
+    const principal = await authenticate(req);
+
+    if (req.method === "GET" && url.pathname === "/v1/agent/plugins") {
+      writeJson(res, 200, { plugins: plugins.list() }, cors);
+      return;
+    }
+
+    if (url.pathname === "/v1/agent/sessions") {
+      if (req.method === "POST") {
+        writeJson(res, 201, runtime.createSession(principal), cors);
+        return;
+      }
+      if (req.method === "GET") {
+        writeJson(res, 200, { sessions: runtime.listSessions(principal) }, cors);
+        return;
+      }
+    }
+
+    const sessionMatch = url.pathname.match(/^\/v1\/agent\/sessions\/([0-9a-f-]+)(?:\/(messages|events|stop))?$/i);
+    if (sessionMatch) {
+      const [, sessionId, action] = sessionMatch;
+
+      if (!action && req.method === "GET") {
+        writeJson(res, 200, runtime.getSession(principal, sessionId), cors);
+        return;
+      }
+
+      if (action === "messages" && req.method === "POST") {
+        const body = await readJson(req);
+        writeJson(res, 202, runtime.sendMessage(principal, sessionId, body.content), cors);
+        return;
+      }
+
+      if (action === "stop" && req.method === "POST") {
+        writeJson(res, 200, runtime.stop(principal, sessionId), cors);
+        return;
+      }
+
+      if (action === "events" && req.method === "GET") {
+        runtime.assertOwnedSession(principal, sessionId);
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          ...cors,
+        });
+        res.write(": connected\n\n");
+        const after = parseAfterSequence(req, sessionId, url);
+        for (const event of events.replay(sessionId, after)) writeSse(res, event);
+        const unsubscribe = events.subscribe(sessionId, (event) => writeSse(res, event));
+        const heartbeat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+        req.on("close", () => {
+          clearInterval(heartbeat);
+          unsubscribe();
+        });
+        return;
+      }
+    }
+
+    const approvalMatch = url.pathname.match(/^\/v1\/agent\/approvals\/([0-9a-f-]+)$/i);
+    if (approvalMatch && req.method === "POST") {
+      const body = await readJson(req, 2048);
+      const result = await runtime.decideApproval(principal, approvalMatch[1], body.decision);
+      writeJson(res, 200, result, cors);
+      return;
+    }
+
+    throw new RuntimeError("NOT_FOUND", 404);
+  } catch (error) {
+    if (!res.headersSent) writeError(res, error, cors);
+    else res.end();
+  }
+});
+
+server.listen(port, host, () => {
+  console.log(JSON.stringify({ kind: "sinera.agent.started", host, port }));
+});
