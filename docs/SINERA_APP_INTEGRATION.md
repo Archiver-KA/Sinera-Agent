@@ -50,6 +50,7 @@ Agent configuration:
 ```text
 SINERA_APP_API_BASE_URL=https://<current-sinera-api-origin>
 SINERA_ALLOWED_ORIGINS=https://<sinera-web-origin>
+SINERA_AGENT_DB_PATH=/var/lib/sinera-agent/runtime.sqlite
 SINERA_MODEL_ENDPOINT=https://<model-endpoint>
 SINERA_MODEL_API_KEY=<server-only>
 SINERA_MODEL_ID=<model-id>
@@ -80,7 +81,10 @@ function agentBaseUrl() {
     .replace(/\/+$/, "");
 }
 
-async function agentRequest(path, { method = "GET", accessToken, body, signal } = {}) {
+async function agentRequest(
+  path,
+  { method = "GET", accessToken, body, signal, headers = {} } = {},
+) {
   const base = agentBaseUrl();
   if (!base) return { ok: false, code: "DEPENDENCY_UNAVAILABLE" };
 
@@ -91,12 +95,13 @@ async function agentRequest(path, { method = "GET", accessToken, body, signal } 
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
+        ...headers,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
   } catch {
-    return { ok: false, code: "DEPENDENCY_UNAVAILABLE" };
+    return { ok: false, code: "DEPENDENCY_UNAVAILABLE", uncertain: method !== "GET" };
   }
 
   let parsed = null;
@@ -118,11 +123,13 @@ export function listAgentSessions(accessToken) {
   return agentRequest("/v1/agent/sessions", { accessToken });
 }
 
-export function sendAgentMessage(accessToken, sessionId, content) {
+export function sendAgentMessage(accessToken, sessionId, content, idempotencyKey, signal) {
   return agentRequest(`/v1/agent/sessions/${sessionId}/messages`, {
     method: "POST",
     accessToken,
     body: { content },
+    signal,
+    headers: { "Idempotency-Key": idempotencyKey },
   });
 }
 
@@ -144,7 +151,53 @@ export function decideAgentApproval(accessToken, approvalId, decision) {
 
 Keep authentication ownership outside this adapter. Pass the access token from the existing app-wide session layer, just as Messenger and other wired workspaces do.
 
-## 4. SSE must use authenticated fetch
+## 4. Message idempotency is mandatory
+
+Every message POST requires an `Idempotency-Key` header. Generate the key once for one user submit and preserve that exact key across transport retries.
+
+Example controller logic:
+
+```js
+const command = {
+  content: submittedText,
+  idempotencyKey: crypto.randomUUID(),
+};
+
+let result = await sendAgentMessage(
+  accessToken,
+  sessionId,
+  command.content,
+  command.idempotencyKey,
+);
+
+if (!result.ok && result.uncertain) {
+  // The request may have reached the server before the connection failed.
+  // Retry the exact same command with the exact same key.
+  result = await sendAgentMessage(
+    accessToken,
+    sessionId,
+    command.content,
+    command.idempotencyKey,
+  );
+}
+```
+
+Do not generate a new key for an automatic network retry. A new key means a new Agent command.
+
+Server behavior is fixed:
+
+```text
+same key + same content
+  -> same responseId
+  -> no duplicate message/model turn
+
+same key + different content
+  -> 409 IDEMPOTENCY_CONFLICT
+```
+
+If a user explicitly retries a failed/cancelled turn, create a new key because that is a new command.
+
+## 5. SSE must use authenticated fetch
 
 Native browser `EventSource` does not provide the required Bearer header. Use `fetch()` and parse the event stream.
 
@@ -192,9 +245,9 @@ export async function streamAgentEvents(
 }
 ```
 
-Production client work should additionally preserve the latest event `sequence` and reconnect with `after=<sequence>`.
+The controller must preserve the latest event `sequence` and reconnect with `after=<sequence>`. Persisted Agent events are authoritative; reconnect must project from them instead of inventing local completion state.
 
-## 5. Map Agent events into `ConversationWorkspace`
+## 6. Map Agent events into `ConversationWorkspace`
 
 Do not expose transport/provider objects to React. Convert events into UI state.
 
@@ -214,9 +267,11 @@ Initial mapping:
 | `approval.approved` | close approval UI and continue waiting for response |
 | `approval.denied` | close approval UI and show denied state |
 
+`response.failed` with `code: "RUNTIME_RESTARTED"` means the runtime restarted while that command was active. Show the turn as failed and let the user explicitly retry; do not silently resubmit it.
+
 The current `ConversationWorkspace.jsx` contains static pizza data and static response variants. Remove those mocks only when the Agent adapter is wired; preserve the prompt stage, composer, toolbar, typography, layout, History action, Share/Copy/reaction actions, and existing `@sinera/ui` components.
 
-## 6. Suggested App state ownership
+## 7. Suggested App state ownership
 
 Use one Agent conversation controller above `ConversationWorkspace`:
 
@@ -227,6 +282,8 @@ Lists route/controller
   |-- activeSessionId        <- Agent session
   |-- sessions[]             <- GET /v1/agent/sessions
   |-- events/messages[]      <- Agent event projection
+  |-- latestSequence         <- SSE replay cursor
+  |-- pendingCommand         <- content + idempotency key during uncertain POST
   |-- streamAbortController  <- browser connection only
   |
   `-- ConversationWorkspace  <- presentation/interactions
@@ -234,21 +291,23 @@ Lists route/controller
 
 Do not maintain an independent authoritative conversation copy inside `ConversationWorkspace` after the live integration. Local state may hold draft text, hover state, copy state, reactions, and other view-only values.
 
-## 7. Prompt submit flow
+## 8. Prompt submit flow
 
 ```text
 User submits SystemComposer
   -> ensure Sinera access token exists
   -> create Agent session if there is no active session
   -> connect authenticated SSE stream
-  -> POST /v1/agent/sessions/:id/messages
+  -> generate one idempotency key
+  -> POST /v1/agent/sessions/:id/messages with that key
+  -> if transport outcome is uncertain, retry same content + same key
   -> server returns 202 + responseId
   -> UI renders only from received events
 ```
 
 Do not treat the `202` response as proof that model or tool work completed.
 
-## 8. History flow
+## 9. History flow
 
 The existing History UI should load:
 
@@ -262,9 +321,9 @@ Selecting a row switches `activeSessionId`, clears the current projection, and r
 GET /v1/agent/sessions/:sessionId/events?after=0
 ```
 
-The current foundation keeps sessions in memory, so this history is not restart-safe yet. Durable session/event storage is a production blocker, not a frontend workaround.
+Sessions and events are durable in the Agent SQLite authority and survive a normal process restart. Do not build a second browser-side history database.
 
-## 9. Approval flow
+## 10. Approval flow
 
 When the UI receives:
 
@@ -294,11 +353,15 @@ or:
 
 Do not auto-approve based on tool name, model text, previous approvals, or UI navigation state.
 
-## 10. Current integration checklist
+Pending approvals intentionally fail closed if the Agent process restarts. The corresponding turn receives `response.failed/RUNTIME_RESTARTED`; the UI must not reconstruct an approval from stale local state.
+
+## 11. Current integration checklist
 
 Before changing the App:
 
 - [ ] Agent `npm run verify` passes.
+- [ ] Agent deployment has persistent storage mounted at `SINERA_AGENT_DB_PATH`.
+- [ ] Deployment runs one Agent process for one runtime database authority.
 - [ ] Agent deployment can reach existing Sinera `/v1/me`.
 - [ ] Browser origin is included in `SINERA_ALLOWED_ORIGINS`.
 - [ ] `VITE_SINERA_AGENT_BASE_URL` is configured.
@@ -309,6 +372,7 @@ Then App work:
 
 - [ ] add `sineraAgent.js`;
 - [ ] add one Agent conversation controller;
+- [ ] generate/preserve one idempotency key per submitted command;
 - [ ] replace static response mock in `ConversationWorkspace`;
 - [ ] wire History to Agent sessions;
 - [ ] wire Stop to `/stop`;
