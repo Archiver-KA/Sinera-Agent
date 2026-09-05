@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import { ApprovalStore } from "./approval-store.js";
 import { AgentRuntime } from "./agent-runtime.js";
@@ -11,6 +12,10 @@ import { PluginRegistry, ToolRegistry } from "./tool-registry.js";
 const host = process.env.SINERA_AGENT_HOST || "127.0.0.1";
 const port = Number(process.env.SINERA_AGENT_PORT || 8788);
 const apiBaseUrl = String(process.env.SINERA_APP_API_BASE_URL || "").replace(/\/+$/, "");
+const maxAttachmentBytes = Math.max(
+  1,
+  Number(process.env.SINERA_AGENT_ATTACHMENT_MAX_BYTES || 20 * 1024 * 1024) || 20 * 1024 * 1024,
+);
 const allowedOrigins = new Set(
   String(process.env.SINERA_ALLOWED_ORIGINS || "")
     .split(",")
@@ -53,6 +58,13 @@ const runtime = new AgentRuntime({
   maxSteps: process.env.SINERA_MAX_AGENT_STEPS,
 });
 
+const RASTER_MEDIA_TYPES = Object.freeze({
+  "image/png": "png",
+  "image/jpeg": "jpeg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+});
+
 function corsHeaders(req) {
   const origin = String(req.headers.origin || "");
   if (!origin) return {};
@@ -86,6 +98,16 @@ function writeError(res, error, headers = {}) {
 }
 
 async function readJson(req, maxBytes = 64 * 1024) {
+  const bytes = await readBytes(req, maxBytes);
+  if (bytes.length === 0) return {};
+  try {
+    return JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new RuntimeError("INVALID_REQUEST", 400);
+  }
+}
+
+async function readBytes(req, maxBytes) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -93,12 +115,57 @@ async function readJson(req, maxBytes = 64 * 1024) {
     if (size > maxBytes) throw new RuntimeError("PAYLOAD_TOO_LARGE", 413);
     chunks.push(chunk);
   }
-  if (size === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new RuntimeError("INVALID_REQUEST", 400);
+  return Buffer.concat(chunks);
+}
+
+function normalizedMediaType(value) {
+  const type = String(value || "application/octet-stream")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  return type || "application/octet-stream";
+}
+
+function sanitizedAttachmentName(value) {
+  const name = String(value || "Attachment")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\\/]/g, "_")
+    .trim();
+  return (name || "Attachment").slice(0, 240);
+}
+
+function detectedRasterMediaType(bytes) {
+  if (
+    bytes.length >= 8
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47
+    && bytes[4] === 0x0d
+    && bytes[5] === 0x0a
+    && bytes[6] === 0x1a
+    && bytes[7] === 0x0a
+  ) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 6) {
+    const prefix = bytes.subarray(0, 6).toString("ascii");
+    if (prefix === "GIF87a" || prefix === "GIF89a") return "image/gif";
   }
+  if (
+    bytes.length >= 12
+    && bytes.subarray(0, 4).toString("ascii") === "RIFF"
+    && bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) return "image/webp";
+  return null;
+}
+
+function attachmentStorageMetadata(bytes, declaredMediaType) {
+  const detected = detectedRasterMediaType(bytes);
+  if (RASTER_MEDIA_TYPES[declaredMediaType] && detected !== declaredMediaType) {
+    throw new RuntimeError("ATTACHMENT_TYPE_MISMATCH", 400);
+  }
+  if (detected) return { kind: "image", mediaType: detected };
+  return { kind: "file", mediaType: declaredMediaType };
 }
 
 function parseAfterSequence(req, sessionId, url) {
@@ -155,6 +222,41 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (url.pathname === "/v1/agent/attachments" && req.method === "POST") {
+      const data = await readBytes(req, maxAttachmentBytes);
+      if (data.length === 0) throw new RuntimeError("INVALID_ATTACHMENT", 400);
+      const declaredMediaType = normalizedMediaType(req.headers["content-type"]);
+      const metadata = attachmentStorageMetadata(data, declaredMediaType);
+      const attachment = store.saveAttachment({
+        id: randomUUID(),
+        userId: principal.applicationUserId,
+        kind: metadata.kind,
+        name: sanitizedAttachmentName(url.searchParams.get("name")),
+        mediaType: metadata.mediaType,
+        data,
+      });
+      writeJson(res, 201, { attachment }, cors);
+      return;
+    }
+
+    const attachmentMatch = url.pathname.match(/^\/v1\/agent\/attachments\/([0-9a-f-]+)$/i);
+    if (attachmentMatch && req.method === "GET") {
+      const attachment = store.readAttachment({
+        id: attachmentMatch[1],
+        userId: principal.applicationUserId,
+      });
+      if (!attachment) throw new RuntimeError("NOT_FOUND", 404);
+      res.writeHead(200, {
+        "Content-Type": attachment.mediaType,
+        "Content-Length": attachment.bytes,
+        "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(attachment.name)}`,
+        "X-Content-Type-Options": "nosniff",
+        ...cors,
+      });
+      res.end(attachment.data);
+      return;
+    }
+
     if (url.pathname === "/v1/agent/sessions") {
       if (req.method === "POST") {
         writeJson(res, 201, runtime.createSession(principal), cors);
@@ -200,7 +302,7 @@ const server = http.createServer(async (req, res) => {
         writeJson(
           res,
           202,
-          runtime.sendMessage(principal, sessionId, body.content, idempotencyKey),
+          runtime.sendMessage(principal, sessionId, body.content, idempotencyKey, body.attachments),
           cors,
         );
         return;
