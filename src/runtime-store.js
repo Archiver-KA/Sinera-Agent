@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -37,10 +38,26 @@ function parseEventData(row) {
   }
 }
 
+function attachmentRefFromRow(row) {
+  if (!row) return null;
+  return Object.freeze({
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    mediaType: row.media_type,
+    bytes: Number(row.bytes),
+    sha256: row.sha256,
+  });
+}
+
 function historyTitle(content) {
   const text = typeof content === "string" ? content.trim() : "";
   if (!text) return "New conversation";
   return text.length > 72 ? `${text.slice(0, 72).trim()}…` : text;
+}
+
+function digestBytes(data) {
+  return createHash("sha256").update(data).digest("hex");
 }
 
 export class RuntimeStore {
@@ -93,6 +110,33 @@ export class RuntimeStore {
 
       CREATE INDEX IF NOT EXISTS idx_message_commands_active
         ON message_commands(session_id, status);
+
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('image', 'file')),
+        name TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL CHECK(bytes >= 0),
+        sha256 TEXT NOT NULL,
+        data BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_attachments_user_created
+        ON attachments(user_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS message_attachments (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        attachment_id TEXT NOT NULL REFERENCES attachments(id),
+        ordinal INTEGER NOT NULL,
+        PRIMARY KEY(message_id, ordinal),
+        UNIQUE(message_id, attachment_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_message_attachments_session
+        ON message_attachments(session_id, message_id, ordinal);
     `);
   }
 
@@ -222,6 +266,31 @@ export class RuntimeStore {
     return result;
   }
 
+  saveAttachment({ id, userId, kind, name, mediaType, data, createdAt = new Date().toISOString() }) {
+    const bytes = Buffer.from(data);
+    const sha256 = digestBytes(bytes);
+    this.#db
+      .prepare(
+        `INSERT INTO attachments(
+          id, user_id, kind, name, media_type, bytes, sha256, data, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, userId, kind, name, mediaType, bytes.length, sha256, bytes, createdAt);
+    return Object.freeze({ id, kind, name, mediaType, bytes: bytes.length, sha256 });
+  }
+
+  readAttachment({ id, userId }) {
+    const row = this.#db
+      .prepare("SELECT * FROM attachments WHERE id = ? AND user_id = ?")
+      .get(id, userId);
+    if (!row) return null;
+    const data = Buffer.from(row.data);
+    if (data.length !== Number(row.bytes) || digestBytes(data) !== row.sha256) {
+      throw new Error("attachment integrity check failed");
+    }
+    return Object.freeze({ ...attachmentRefFromRow(row), data });
+  }
+
   append(sessionId, type, data = {}) {
     const at = new Date().toISOString();
     const event = this.#transaction(() => this.#appendInTransaction(sessionId, type, data, at));
@@ -256,6 +325,7 @@ export class RuntimeStore {
     messageId,
     responseId,
     content,
+    attachments = [],
     at = new Date().toISOString(),
   }) {
     const emitted = [];
@@ -284,6 +354,17 @@ export class RuntimeStore {
         .get(sessionId);
       if (active) return { kind: "busy", responseId: active.response_id };
 
+      const resolvedAttachments = [];
+      for (const requested of attachments) {
+        const row = this.#db
+          .prepare("SELECT * FROM attachments WHERE id = ? AND user_id = ?")
+          .get(requested.id, userId);
+        if (!row) return { kind: "attachment_not_found" };
+        const ref = attachmentRefFromRow(row);
+        if (requested.kind !== ref.kind) return { kind: "attachment_mismatch" };
+        resolvedAttachments.push(ref);
+      }
+
       this.#db
         .prepare(
           `INSERT INTO message_commands(
@@ -292,7 +373,21 @@ export class RuntimeStore {
         )
         .run(sessionId, idempotencyKey, userId, requestHash, responseId, at, at);
       this.#db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(at, sessionId);
-      emitted.push(this.#appendInTransaction(sessionId, "message.user", { messageId, content }, at));
+      resolvedAttachments.forEach((attachment, ordinal) => {
+        this.#db
+          .prepare(
+            "INSERT INTO message_attachments(session_id, message_id, attachment_id, ordinal) VALUES (?, ?, ?, ?)",
+          )
+          .run(sessionId, messageId, attachment.id, ordinal);
+      });
+      emitted.push(
+        this.#appendInTransaction(
+          sessionId,
+          "message.user",
+          { messageId, content, attachments: resolvedAttachments },
+          at,
+        ),
+      );
       emitted.push(this.#appendInTransaction(sessionId, "response.started", { responseId }, at));
       return { kind: "accepted", responseId, status: "running" };
     });
