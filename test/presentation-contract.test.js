@@ -25,7 +25,7 @@ function registries(fetchImpl = async () => new Response(null, { status: 503 }))
 
 test("Sinera read tools publish bounded presentation without identity internals", async () => {
   const { tools, plugins } = registries(async (url) => {
-    if (url.endsWith("/v1/me")) {
+    if (String(url).endsWith("/v1/me")) {
       return Response.json({
         applicationUserId: "user-1",
         accountState: "active",
