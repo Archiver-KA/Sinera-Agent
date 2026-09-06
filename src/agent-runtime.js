@@ -280,6 +280,7 @@ export class AgentRuntime {
         callId: pending.call.id,
         tool: pending.call.name,
         result: outcome.value,
+        ...(outcome.presentation ? { presentation: outcome.presentation } : {}),
       });
       pending.messages.push({
         role: "tool",
@@ -311,10 +312,12 @@ export class AgentRuntime {
           });
 
           for (const call of result.toolCalls) {
+            const presentation = this.tools.presentationForCall(call);
             this.events.append(sessionId, "tool.started", {
               callId: call.id,
               tool: call.name,
               arguments: call.arguments,
+              ...(presentation ? { presentation } : {}),
             });
             const outcome = await this.tools.execute({
               sessionId,
@@ -347,6 +350,7 @@ export class AgentRuntime {
               callId: call.id,
               tool: call.name,
               result: outcome.value,
+              ...(outcome.presentation ? { presentation: outcome.presentation } : {}),
             });
             state.messages.push({
               role: "tool",
